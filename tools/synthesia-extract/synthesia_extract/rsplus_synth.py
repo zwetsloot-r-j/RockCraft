@@ -13,7 +13,11 @@ never real footage, artwork or a song:
 * white-key lanes centred on the part of the key visible between black keys;
 * bars drawn as glassy tubes (bright edges, dimmer body), hollow black-key
   bars, pale "missed" bars, white "MISS" text on the hit line, a drifting teal
-  fog glow, and magenta/teal hand-zone tints on the floor.
+  fog glow, and magenta/teal hand-zone tints on the floor;
+* finger numbers (M27-E): a small digit just above each fingered note's head,
+  scrolling with it, cyan for the right hand and pink for the left.  Drawn
+  with OpenCV's Hershey font squeezed to the game's narrow proportions — not
+  the stroke templates the reader matches against.
 
 Frames are produced lazily (:meth:`RsSynth.frames`) so a test clip never has to
 sit in memory whole.
@@ -45,6 +49,23 @@ SEPARATOR = (40, 40, 40)
 LEFT_TINT = _hsv(140, 50, 70)
 RIGHT_TINT = _hsv(92, 140, 70)
 GLOW_HUE = 98
+RIGHT_DIGIT = _hsv(84, 200, 240)
+LEFT_DIGIT = _hsv(158, 170, 235)
+# Digit glyph width / height, as measured on the game's font (M27-E spec, E0).
+_DIGIT_ASPECT = {1: 0.4, 2: 0.51, 3: 0.5, 4: 0.67, 5: 0.61}
+# Digit placement: centre this many local lane widths above the head, this tall.
+_DIGIT_ABOVE = 0.64
+_DIGIT_HEIGHT = 0.34
+
+
+def _digit_mask(digit: int, h: int) -> np.ndarray:
+    """An anti-aliased digit glyph ``h`` px tall, squeezed to the game's width."""
+    big = np.zeros((80, 80), np.uint8)
+    cv2.putText(big, str(digit), (12, 66), cv2.FONT_HERSHEY_SIMPLEX, 2.2, 255, 9, cv2.LINE_AA)
+    ys, xs = np.nonzero(big > 60)
+    g = big[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1].astype(np.float32) / 255.0
+    w = max(2, int(round(h * _DIGIT_ASPECT[digit])))
+    return cv2.resize(g, (w, max(3, h)), interpolation=cv2.INTER_AREA)
 
 # Bar styles.
 TUBE = "tube"  # bright edges, mid-bright body (white-key bars)
@@ -61,6 +82,13 @@ class RsNote:
     style: str = TUBE
     miss_from_us: Optional[int] = None  # white "MISS" text on the hit line...
     miss_to_us: Optional[int] = None  # ...over this note during [from, to)
+    finger: Optional[int] = None  # digit drawn above the head (M27-E)
+    finger_hand: str = "Right"  # its colour: "Right" cyan, "Left" pink
+    finger_after: Optional[int] = None  # a different digit from...
+    finger_switch_us: Optional[int] = None  # ...this playback time on
+    finger_from_us: Optional[int] = None  # digit only visible during [from, to)
+    finger_to_us: Optional[int] = None
+    finger_faint: bool = False  # blurred, low-contrast digit
 
 
 @dataclass(frozen=True)
@@ -324,6 +352,34 @@ class RsSynth:
                     (245, 245, 245),
                     -1,
                 )
+
+        # Finger digits above each head still on its way to the hit line.
+        for n in self.notes:
+            if n.finger is None or n.start_us <= now_us:
+                continue
+            if n.finger_from_us is not None and not n.finger_from_us <= now_us < (n.finger_to_us or 0):
+                continue
+            digit = n.finger
+            if n.finger_after is not None and n.finger_switch_us is not None and now_us >= n.finger_switch_us:
+                digit = n.finger_after
+            y_head = self._y(n.start_us, now_us)
+            if y_head <= cfg.top + 2 * cfg.key_w:
+                continue
+            kw = cfg.key_w * self._scale(y_head)
+            g = _digit_mask(digit, int(round(_DIGIT_HEIGHT * kw)))
+            colour = np.array(RIGHT_DIGIT if n.finger_hand == "Right" else LEFT_DIGIT, np.float32)
+            if n.finger_faint:
+                g = cv2.GaussianBlur(g, (0, 0), 1.2) * 0.35
+                colour = colour * 0.55
+            cx = self._x(self.lane_x(n.pitch), y_head)
+            cy = y_head - _DIGIT_ABOVE * kw
+            x0, y0 = int(round(cx - g.shape[1] / 2)), int(round(cy - g.shape[0] / 2))
+            x1, y1 = x0 + g.shape[1], y0 + g.shape[0]
+            if x0 < 0 or y0 < 0 or x1 > cfg.width or y1 > cfg.height:
+                continue
+            roi = img[y0:y1, x0:x1].astype(np.float32)
+            a = g[..., None]
+            img[y0:y1, x0:x1] = (roi * (1 - a) + colour * a).astype(np.uint8)
 
         self._edges(img)
         return img

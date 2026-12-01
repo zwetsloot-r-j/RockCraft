@@ -111,6 +111,16 @@ right zone teal). It handles hollow black-key bars, pale missed notes, "MISS"
 text, the hit effect and fog glows; see the spec for the thresholds and their
 measurements.
 
+**Finger numbers (M27-E, `synthesia_extract/rsplus_fingers.py`, spec
+`specs/M27-E-finger-rsplus.md`).** Rocksmith+ draws a small digit 1–5 above each
+note's head, cyan for the right hand and pink for the left. A second pass over
+the video averages each note's digit over the frames it scrolls in, and reads
+it against stroke templates drawn in code. A note only gets a finger when the
+reading is clear: a wrong finger is worse than none. The digit's colour also
+sets the note's hand, which is more reliable than the floor tint at the start of
+a phrase. `--no-fingers` (or `ROCKCRAFT_NO_FINGERS=1`) skips the pass, which
+also saves the second decode of the video.
+
 **Capturing:** turn off exclusive audio mode in Rocksmith+ so Windows' recorder
 gets the sound, and **don't play along** — notes you hit are consumed early and
 read as very short, while missed notes keep their full length. Timing is
