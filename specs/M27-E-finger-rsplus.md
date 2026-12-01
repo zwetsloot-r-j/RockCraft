@@ -12,6 +12,11 @@ extractor can read that number **clearly**, the imported note carries it;
 when it cannot, the note gets none. A wrong number is worse than a missing
 one, so the bar for "clearly" is high.
 
+**Scope change after E0 (agreed with the author, 2026-12-01):** the digit's
+colour says which hand plays the note, more reliably than the floor-zone tint
+the extractor used before, so the hand of a note whose digit is read now comes
+from that colour. Read-only notes still fall back to the floor tint.
+
 ## Context
 
 - Extractor: `tools/synthesia-extract/synthesia_extract/rsplus.py` (M6-G), then
@@ -48,48 +53,68 @@ layout" section of this spec (words and measurements only — no frames):
 If the numbers turn out not to be readable at capture resolution, stop: write
 that finding into this spec, comment on the issue, and close it without code.
 
-### E1 — capture the digit patches (`rsplus.py`)
+### E1 — capture the digit patches (`rsplus_fingers.py`)
 
-- During `extract_frames`, besides the 1-px band, keep a small grey patch per
-  lane **only for frames where that lane shows overlay text** (the existing
-  white-text test), sized from the geometry found in E0. Memory must stay
-  bounded: patches are tiny and only kept while text is present.
-- Do not change how notes, hands or `WEAK`/`STRONG` states are detected.
+_Revised after E0: the digit is not overlay text at the hit line but rides
+above each note's head, so it is read while the note is still on its way._
+
+- **Scroll model.** During the first pass, also keep one-pixel bands at six
+  rows ½ to 3 lane widths above the hit line. Each row's lag behind the one
+  below it (cross-correlated onset trains; a few frames, well under the
+  spacing of repeated notes) adds up to "how many frames before the hit line
+  is a head at row y"; positions in between interpolate in `1 / (y − vy)`.
+- **Second pass.** Once the notes are known, stream the frames again and, for
+  each note and each frame while its head is 0.4–3 lane widths above the hit
+  line, resample the patch just above the head (scaled to the local lane
+  width, upsampled ×4). Turn it into soft cyan and pink colour maps; a colour
+  counts only when its ink is a centred, digit-sized glyph (not a bar in a
+  digit-like hue, not the highway edge, not the neighbouring lane's digit).
+  Align each frame's glyph on its centroid and accumulate. Memory: one small
+  map per note and frame read.
+- Do not change how notes or `WEAK`/`STRONG` states are detected.
 
 ### E2 — classify
 
-- A pure function `read_digit(patch) -> tuple[int | None, float]` returning a
-  finger 1–5 (or `None`) and a score, using OpenCV only — normalise the patch
-  (threshold, crop to the glyph's bounding box, scale to a fixed size) and
-  compare against five templates.
-- Templates are generated in code at import time from an OpenCV built-in font,
-  or, if E0 shows the game's glyphs differ too much for that, from small
-  hand-drawn binary arrays defined in the source. **No image files, and nothing
+- A pure function `read_digit(glyph) -> tuple[int | None, float]` returning a
+  finger 1–5 (or `None`) and a score, using OpenCV only, applied to the
+  note's **averaged** glyph (one frame is too small to read).
+- Templates are drawn in code from **hand-written stroke paths** in the game's
+  narrow style, over a range of sizes, widths and stroke weights: E0 showed
+  OpenCV's built-in fonts are too wide to match. **No image files, and nothing
   derived from a real frame, is committed.**
-- "MISS" and any other non-digit text must classify as `None`: reject patches
-  whose glyph bounding box is much wider than one digit.
+- The best match must pass shape checks (width/height per digit; the width of
+  the glyph's foot separates `1` from `3`; digits are strokes, not blobs) and
+  beat the runner-up by `FINGER_MIN_MARGIN`. "MISS" and any other non-digit
+  text classify as `None`.
 
 ### E3 — assign to notes
 
-- For each note, gather the patches of its lane within the window E0
-  established around its onset, classify each, and vote.
 - Assign a finger only when **all** hold; otherwise `None`:
-  - at least `FINGER_MIN_FRAMES` (start at 3) patches classified as a digit;
-  - at least `FINGER_MIN_AGREE` (start at 0.8) of them agree;
-  - their mean score clears `FINGER_MIN_SCORE`.
-- `series_to_notes` sets `ExtractedNote.finger`; the M6-H anchoring keeps it.
+  - at least `FINGER_MIN_FRAMES` (3) frames showed a digit-coloured glyph, and
+    `HAND_MIN_AGREE` (0.9) of them agree on the colour;
+  - the averaged glyph reads as a digit (score ≥ `FINGER_MIN_SCORE`, margin
+    ≥ `FINGER_MIN_MARGIN`, shape checks);
+  - the first and second halves of the frames, averaged separately, read the
+    same digit (this replaces per-frame voting).
+- The hand comes from the colour when the first condition holds, else from
+  the floor tint as before.
+- `extract_frames` sets `ExtractedNote.finger` (and `hand`) after
+  `series_to_notes`; the M6-H anchoring keeps it.
   A fragment that anchoring drops takes its finger with it; do not move a
   finger to a neighbouring note.
 - CLI flag `--no-fingers` on `extract.py` (and env `ROCKCRAFT_NO_FINGERS=1`,
   following `ROCKCRAFT_LINEAR_KEYBOARD`) skips E1–E3 entirely, giving today's
-  output byte for byte. The default is to read them.
+  notes and hands unchanged. The default is to read them. A one-shot frame
+  stream that cannot be re-read skips them too (with a log line).
 - Bump `RSPLUS_EXTRACTOR_VERSION`.
 
 ### E4 — synthetic renderer (`rsplus_synth.py`)
 
-`RsNote` gains an optional `finger`; the renderer draws the digit the way E0
-describes (position, timing, size). Draw it with a font and size that are
-**not** the classifier's template source, so the test is not a tautology.
+`RsNote` gains an optional `finger` (plus its hand colour, a visibility
+window, a mid-way change and a faint variant); the renderer draws the digit
+the way E0 describes (above the head, scrolling, ~⅓ lane tall, cyan/pink).
+It uses OpenCV's Hershey font squeezed to the game's proportions — **not**
+the classifier's stroke templates — so the test is not a tautology.
 
 ## Tests (synthetic only)
 
@@ -103,7 +128,10 @@ describes (position, timing, size). Draw it with a font and size that are
 - A blurred / low-contrast digit below the score threshold gives `None`.
 - Digits on adjacent lanes at the same time are assigned to the right notes.
 - Black-key (narrow) lane: read correctly or `None`, never a wrong digit.
-- Hands and note timings are identical with and without finger reading.
+- Note timings are identical with and without finger reading; with no digits
+  the whole chart is identical; a digit's colour overrides a contrary floor
+  tint.
+- A bar whose hue is close to a digit colour does not decide the hand.
 - The finger survives `rsplus_audio.anchor_notes`.
 
 ## Scope boundaries (do NOT)
@@ -111,18 +139,55 @@ describes (position, timing, size). Draw it with a font and size that are
 - Do not commit any real capture, frame, crop, template taken from a frame,
   extracted chart or audio.
 - No new Python dependencies (no pytesseract/easyocr/torch).
-- Do not change note, hand or timing detection, or the Synthesia path.
+- Do not change note or timing detection, or the Synthesia path. (Hand
+  detection changes only as described above.)
 - Do not change the `ExtractedChart` schema beyond what M27-D added.
 - No finger reading for Synthesia-style videos.
 - Never guess: below the thresholds the answer is `None`.
 
 ## Known limitations / observed layout
 
-_To be filled in by E0._
+Observed on two real captures (960×564, 30 fps; never committed), E0:
+
+- **Where:** every note carries one digit, drawn just above its **head** (the
+  onset end of the bar). On a held note it sits over the start of the tail.
+  It scrolls with the note; nothing is drawn at the hit line itself.
+- **When:** from the moment the note appears far up the highway until its head
+  reaches the hit line, so ~30 frames are usable per note. After the hit line
+  it is gone; the "MISS" text is a separate, white label and does not mix
+  with it.
+- **Size:** about ⅓ of the local lane width tall (≈ 9 px near the hit line),
+  narrower than tall (width/height ≈ 0.4 for 1, 0.5 for 2/3, 0.6 for 5, 0.67
+  for 4). Its centre sits 0.06 lane widths left to 0.18 right of the lane
+  centre. A narrow sans font; OpenCV's built-in fonts do not match it.
+- **Colour:** by **hand**: saturated cyan (OpenCV hue 75–92) for the right
+  hand, pink (148–168) for the left. Bars are coloured by pitch class and
+  stay off those hues, except that some keys' bars come within a few hues of
+  the pink (e.g. B ≈ 150 in one capture), which the reader must not mistake for
+  a digit.
+- **Readability:** a single frame's glyph is too small to read reliably;
+  the average of a note's frames is clear.
+
+Results with the implementation (local runs, not committed):
+
+- Capture A (1751-note chart, labelled by hand from glyph clusters for
+  evaluation only): of the extractor's 853 notes, 830 matched a labelled note;
+  675 got a finger, **all correct**; 155 got none. Hands from the colour: 830
+  agree, 0 disagree.
+- Capture B (unseen while tuning): 486 of 763 notes fingered. Spot-checks of
+  20 random fingered notes against the video: the first sample had **one wrong
+  finger** (19/20, the phantom note below); after that fix, two further
+  samples of 20 were **20/20** each, the last one on the final code.
+- Fixed on the way: a phantom note (no gem on its lane: the hit-line reader's
+  known "MISS" artefact) took its neighbour's digit — now a frame only counts
+  when the glyph is centred on the note's lane.
+- Limits: a note with no gem of its own gets no finger (correct); the
+  hit-line reader still merges repeated notes on one key, and a merged note
+  carries only its first gem's finger.
 
 ## Acceptance
 
-- [ ] E0 findings written into this spec
+- [x] E0 findings written into this spec
 - [ ] `pytest` green in `tools/synthesia-extract`
 - [ ] `scripts/check-no-media.sh` passes
 - [ ] Run locally on a real capture (not committed): spot-check 20 fingered

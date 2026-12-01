@@ -28,17 +28,20 @@ Output is the same M6-A :class:`ExtractedChart` the Synthesia path emits.
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 import cv2
 import numpy as np
 
+from . import rsplus_fingers as _fingers
 from .io import sparse_sample, stream_frames, video_info
 from .schema import ExtractedChart, ExtractedNote, Hand, SourceMeta
 
-RSPLUS_EXTRACTOR_VERSION = "rsplus-extract 0.1.0"
+# 0.2.0: finger numbers (and the hand from their colour), M27-E.
+RSPLUS_EXTRACTOR_VERSION = "rsplus-extract 0.2.0"
 
 # --- colour thresholds (OpenCV HSV: H 0..179, S/V 0..255) -------------------
 
@@ -842,6 +845,33 @@ def series_to_notes(
     return notes
 
 
+def _read_fingers(notes, geo, state_m, model_bands, frames_again, fps, log) -> None:
+    """M27-E: set each note's finger (and its hand) from the digit drawn above it."""
+    model = _fingers.fit_scroll_model(geo, model_bands, state_m, log=log)
+    if model is None:
+        log("rsplus: fingers: no scroll model; skipping finger numbers")
+        return
+    lane_x = {ln.pitch: ln.x for ln in geo.lanes}
+    frame_us = 1e6 / fps
+    targets = [_fingers.Target(n.pitch, lane_x[n.pitch], n.start_us / frame_us) for n in notes]
+    glyphs = _fingers.collect(frames_again(), geo, model, targets)
+    hands = fingered = 0
+    for n, g in zip(notes, glyphs):
+        hand, finger = _fingers.judge(g)
+        if hand is not None:
+            n.hand = Hand.LEFT if hand == "Left" else Hand.RIGHT
+            hands += 1
+        if finger is not None:
+            n.finger = finger
+            fingered += 1
+    log(f"rsplus: fingers: {fingered}/{len(notes)} notes fingered, {hands} hands from the digit colour")
+
+
+def fingers_enabled_by_env() -> bool:
+    """``ROCKCRAFT_NO_FINGERS=1`` turns finger reading off (like ``--no-fingers``)."""
+    return os.environ.get("ROCKCRAFT_NO_FINGERS", "") in ("", "0")
+
+
 def extract_frames(
     frames: Iterable[np.ndarray],
     fps: float,
@@ -850,8 +880,18 @@ def extract_frames(
     title: Optional[str] = None,
     octave_shift: int = 0,
     log=None,
+    fingers: bool = True,
+    frames_again: Optional[Callable[[], Iterable[np.ndarray]]] = None,
 ) -> ExtractedChart:
-    """Extract a chart from a frame stream (calibrated on ``calib_frames``)."""
+    """Extract a chart from a frame stream (calibrated on ``calib_frames``).
+
+    With ``fingers`` (the default) the finger numbers Rocksmith+ draws above
+    each note are read too (M27-E, :mod:`.rsplus_fingers`), which needs a
+    second pass over the frames: ``frames_again`` returns a fresh iterator over
+    the same clip.  An in-memory ``frames`` list is simply re-read; a one-shot
+    stream without ``frames_again`` skips the fingers.  A note whose digit is
+    read also takes its hand from the digit's colour.
+    """
     log = log or (lambda msg: print(msg, file=sys.stderr))
     geo = calibrate(calib_frames, octave_shift=octave_shift)
     lo = min(ln.pitch for ln in geo.lanes) if geo.lanes else 0
@@ -864,7 +904,20 @@ def extract_frames(
     )
     for d in geo.notes:
         log(f"rsplus: {d}")
-    bands = [sample_band(f, geo) for f in frames]
+    if fingers and frames_again is None and isinstance(frames, (list, tuple)):
+        frames_again = lambda: frames  # noqa: E731 — an in-memory clip can be re-read
+    read_fingers = fingers and frames_again is not None
+    if fingers and not read_fingers:
+        log("rsplus: fingers: frames cannot be re-read; skipping finger numbers")
+    m_rows = _fingers.model_rows(geo) if read_fingers else []
+    m_rows = [y for y in m_rows if 1 <= y < geo.hit_top]
+    model_bands: dict[int, list[np.ndarray]] = {y: [] for y in m_rows}
+    bands = []
+    for f in frames:
+        bands.append(sample_band(f, geo))
+        for y in m_rows:
+            hsv = cv2.cvtColor(f[y - 1 : y + 2], cv2.COLOR_BGR2HSV)
+            model_bands[y].append(np.median(hsv, axis=0).astype(np.uint8))
     geo = refine_lanes(geo, bands, log=log)
     state_rows: list[np.ndarray] = []
     hue_rows: list[np.ndarray] = []
@@ -879,6 +932,8 @@ def extract_frames(
         state_m = np.zeros((0, len(geo.lanes)), dtype=np.int8)
         hue_m = np.zeros((0, len(geo.lanes)))
     notes = series_to_notes(state_m, hue_m, geo.lanes, fps)
+    if read_fingers and notes:
+        _read_fingers(notes, geo, state_m, model_bands, frames_again, fps, log)
     src = SourceMeta(
         extractor_version=RSPLUS_EXTRACTOR_VERSION,
         title=title,
@@ -902,14 +957,23 @@ def extract_video(
     title: Optional[str] = None,
     octave_shift: int = 0,
     log=None,
+    fingers: bool = True,
 ) -> ExtractedChart:
     """Extract a chart from a Rocksmith+ video file.
 
     Calibrates on 40 frames spread over the clip, then streams every frame at
-    full rate, keeping only each frame's one-row sample band in memory.
+    full rate, keeping only each frame's few one-row bands in memory.  Reading
+    the finger numbers streams the file a second time.
     """
     calib, _ = sparse_sample(path, 40, fps_override)
     fps, _n, _w, _h = video_info(path, fps_override)
     return extract_frames(
-        stream_frames(path), fps, calib, title=title, octave_shift=octave_shift, log=log
+        stream_frames(path),
+        fps,
+        calib,
+        title=title,
+        octave_shift=octave_shift,
+        log=log,
+        fingers=fingers,
+        frames_again=lambda: stream_frames(path),
     )

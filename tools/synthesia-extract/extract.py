@@ -11,7 +11,7 @@ No downloading, no network — a local file path in, JSON out.
 Usage:
     python extract.py --in <video|frames_dir> --out <chart.json> [--debug]
                       [--fps F] [--anchor-c4-x X] [--scroll PX_PER_S]
-                      [--layout auto|synthesia|rsplus] [--octave-shift N]
+                      [--layout auto|synthesia|rsplus] [--octave-shift N] [--no-fingers]
                       [--audio-fusion --audio <track.wav>]
 
 When ``--in`` is a directory of numbered frames, ``--fps`` is required.
@@ -114,6 +114,12 @@ def main(argv: list[str] | None = None) -> int:
         "highway, or auto-detect (default)",
     )
     parser.add_argument(
+        "--no-fingers", dest="fingers", action="store_false",
+        default=rsplus.fingers_enabled_by_env(),
+        help="Rocksmith+ only: do not read the finger numbers drawn on the notes "
+        "(nor the hand from their colour); also via ROCKCRAFT_NO_FINGERS=1",
+    )
+    parser.add_argument(
         "--octave-shift", dest="octave_shift", type=int, default=0,
         help="Rocksmith+ only: shift every pitch by N octaves, for a video whose "
         "middle-C label is out of view and the octave guess is wrong",
@@ -145,7 +151,8 @@ def main(argv: list[str] | None = None) -> int:
                 frames, fps = load_frames(args.inp, fps_override=args.fps)
                 calib = frames[:: max(1, len(frames) // 40)]
                 chart = rsplus.extract_frames(
-                    frames, fps, calib, title=args.title, octave_shift=args.octave_shift
+                    frames, fps, calib, title=args.title, octave_shift=args.octave_shift,
+                    fingers=args.fingers,
                 )
             else:
                 chart = rsplus.extract_video(
@@ -153,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                     fps_override=args.fps,
                     title=args.title,
                     octave_shift=args.octave_shift,
+                    fingers=args.fingers,
                 )
         elif use_stream:
             chart = extract_chart_streaming(
